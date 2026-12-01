@@ -13,18 +13,25 @@
 #   (# archive-logs: RAM_CAP_OVERFLOW discarded_records=<N> discarded_bytes=<B> max_prev_bytes=<M>)
 #   so the recovered archive explicitly records how much data was discarded.
 
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+INSTALL_ENV="${INSTALL_ENV:-${SCRIPT_DIR}/install-paths.env}"
+if [ -r "$INSTALL_ENV" ]; then
+  . "$INSTALL_ENV"
+fi
+
 LOG_DIR="${LOG_DIR:-/jffs/logs}"
 DNS_LOG="${DNS_LOG:-/tmp/dns.log}"
 FW_ACCEPT_LOG="${FW_ACCEPT_LOG:-/tmp/fw-accept.log}"
 FW_DROP_LOG="${FW_DROP_LOG:-/tmp/fw-drop.log}"
 SYSLOG_DIR="${SYSLOG_DIR:-/var/log}"
-JFFS_MOUNT="${JFFS_MOUNT:-/jffs}"
+JFFS_MOUNT="${JFFS_MOUNT:-$LOG_DIR}"
 NFLOGD_BIN="${NFLOGD_BIN:-/jffs/bin/nflogd}"
+NFLOGD_LAUNCHER="${NFLOGD_LAUNCHER:-${SCRIPT_DIR}/nflogd-launch.sh}"
 GZIP_BIN="${GZIP_BIN:-gzip}"
 AWK_BIN="${AWK_BIN:-awk}"
 TMP_STATE_DIR="${TMPDIR:-/tmp}"
 MAX_KEEP="${MAX_KEEP:-14}"          # keep last 14 daily archives per log type
-MAX_JFFS_PCT="${MAX_JFFS_PCT:-70}"  # prune oldest archives if /jffs reaches 70%
+MAX_JFFS_PCT="${MAX_JFFS_PCT:-70}"  # prune oldest archives if archive mount reaches 70%
 MAX_RAM_KB="${MAX_RAM_KB:-16384}"   # 16 MB RAM cap for live /tmp/dns.log
 SKIP_SIGNALS="${SKIP_SIGNALS:-0}"
 
@@ -42,8 +49,18 @@ reopen_nflogd() {
 
 ensure_nflogd() {
   [ "$SKIP_SIGNALS" = "1" ] && return 0
+  pidof nflogd >/dev/null 2>&1 && return 0
+  if [ -x "$NFLOGD_LAUNCHER" ]; then
+    ("$NFLOGD_LAUNCHER" </dev/null >/dev/null 2>&1 &)
+    return 0
+  fi
   [ -x "$NFLOGD_BIN" ] || return 0
-  pidof nflogd >/dev/null 2>&1 || ("$NFLOGD_BIN" </dev/null >/dev/null 2>&1 &)
+  ("$NFLOGD_BIN" \
+    -http-listen "${NFLOGD_LISTEN:-192.168.1.1:8789}" \
+    -tz "${NFLOGD_TZ:-America/Los_Angeles}" \
+    -token-file "${NFLOGD_TOKEN_FILE:-/jffs/etc/nflogd.token}" \
+    -archive-dir "${NFLOGD_ARCHIVE_DIR:-$LOG_DIR}" \
+    </dev/null >/dev/null 2>&1 &)
 }
 
 # Preserve any leftover .rot from a prior failed archive run before rotating a fresh live log.
@@ -242,26 +259,58 @@ archive_files() {
   return 1
 }
 
+list_telemetry_archives() {
+  LS_FLAGS="$1"
+  PREFIX_FILTER="${2:-}"
+  LOG_PREFIX="${LOG_DIR%/}/"
+  ls "$LS_FLAGS" "${LOG_PREFIX}"*.log.gz 2>/dev/null | while IFS= read -r CANDIDATE; do
+    [ -f "$CANDIDATE" ] && [ ! -L "$CANDIDATE" ] || continue
+    case "$CANDIDATE" in
+      "${LOG_PREFIX}"*)
+        REL="${CANDIDATE#"$LOG_PREFIX"}"
+        case "$REL" in
+          */*) continue ;;
+          *) printf '%s\n' "$CANDIDATE" ;;
+        esac
+        ;;
+    esac
+  done | "$AWK_BIN" -v pfx="$PREFIX_FILTER" '
+    {
+      n = split($0, parts, "/")
+      name = parts[n]
+      if (pfx != "") {
+        pat = "^" pfx "-[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]-[0-9][0-9][0-9][0-9][0-9][0-9]\\.log\\.gz$"
+      } else {
+        pat = "^(dns|fw-drop|fw-accept|syslog)-[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]-[0-9][0-9][0-9][0-9][0-9][0-9]\\.log\\.gz$"
+      }
+      if (name ~ pat) print $0
+    }
+  '
+}
+
 prune_archives() {
-  # Prune beyond MAX_KEEP per log type
+  # Prune beyond MAX_KEEP per telemetry log type (never touch unrelated archives)
   for PREFIX in dns fw-drop fw-accept syslog; do
-    COUNT=$(ls -1 "${LOG_DIR}/${PREFIX}-"*.log.gz 2>/dev/null | wc -l)
+    COUNT=$(list_telemetry_archives "-1d" "$PREFIX" | wc -l | tr -d ' ')
     if [ "$COUNT" -gt "$MAX_KEEP" ]; then
       DEL=$((COUNT - MAX_KEEP))
-      ls -1 "${LOG_DIR}/${PREFIX}-"*.log.gz 2>/dev/null | head -n "$DEL" | while read -r F; do
+      list_telemetry_archives "-1d" "$PREFIX" | head -n "$DEL" | while IFS= read -r F; do
         rm -f "$F"
       done
     fi
   done
 
-  # Hard /jffs capacity guard
+  # Hard archive-mount capacity guard (telemetry archives only)
   if [ -d "$JFFS_MOUNT" ]; then
     while true; do
-      PCT=$(df -k "$JFFS_MOUNT" 2>/dev/null | awk 'NR==2 {gsub(/%/,"",$5); print $5}')
+      PCT=$( (df -P -k "$JFFS_MOUNT" 2>/dev/null || df -k "$JFFS_MOUNT" 2>/dev/null) | "$AWK_BIN" 'NR>1 && NF>=5 {p=$(NF-1)} END{gsub(/%/,"",p); print p}')
       [ -z "$PCT" ] || [ "$PCT" -lt "$MAX_JFFS_PCT" ] && break
-      OLDEST=$(ls -1tr "${LOG_DIR}/"*.log.gz 2>/dev/null | head -n 1)
+      OLDEST=$(list_telemetry_archives "-1trd" | head -n 1)
       [ -z "$OLDEST" ] && break
-      rm -f "$OLDEST"
+      if ! rm -f "$OLDEST" || [ -e "$OLDEST" ]; then
+        echo "archive-logs: failed to prune ${OLDEST}; stopping capacity pruning" >&2
+        break
+      fi
     done
   fi
 }

@@ -396,4 +396,129 @@ if [ "$ACTUAL_FW_BYTES" -ne "$EXPECTED_FW_BYTES" ]; then
   exit 1
 fi
 
+# --- Test 5: ensure_nflogd uses NFLOGD_LAUNCHER and prune_archives checks LOG_DIR when JFFS_MOUNT unset ---
+HOOK_ROOT="${TMP_ROOT}/hook-test"
+HOOK_BIN="${HOOK_ROOT}/bin"
+HOOK_SCRIPTS="${HOOK_ROOT}/scripts"
+HOOK_LOGS="${HOOK_ROOT}/logs"
+mkdir -p "$HOOK_BIN" "$HOOK_SCRIPTS" "$HOOK_LOGS"
+
+LAUNCH_OUT="${HOOK_ROOT}/launcher-args.txt"
+DF_CALLS="${HOOK_ROOT}/df-calls.txt"
+
+cat > "${HOOK_BIN}/pidof" <<'EOF'
+#!/bin/sh
+exit 1
+EOF
+cat > "${HOOK_BIN}/df" <<EOF
+#!/bin/sh
+target=""
+for a in "\$@"; do
+  target="\$a"
+done
+printf '%s\n' "\$*" >> "${DF_CALLS}"
+pct="\${MOCK_DF_PCT:-10%}"
+printf 'Filesystem 1K-blocks Used Available Use%% Mounted on\n/dev/mock 10000 1000 9000 %s %s\n' "\$pct" "\$target"
+EOF
+cat > "${HOOK_SCRIPTS}/nflogd-launch.sh" <<EOF
+#!/bin/sh
+printf 'launched\n' >> "${LAUNCH_OUT}"
+EOF
+chmod +x "${HOOK_BIN}/pidof" "${HOOK_BIN}/df" "${HOOK_SCRIPTS}/nflogd-launch.sh"
+
+PATH="${HOOK_BIN}:$PATH" LOG_DIR="$HOOK_LOGS" DNS_LOG="${HOOK_ROOT}/dns.log" \
+  NFLOGD_LAUNCHER="${HOOK_SCRIPTS}/nflogd-launch.sh" \
+  SKIP_SIGNALS=0 MAX_JFFS_PCT=70 \
+  sh "$ARCHIVE_SCRIPT" ramcheck
+sleep 0.2
+
+if [ ! -s "$LAUNCH_OUT" ]; then
+  echo "FAIL: ensure_nflogd did not invoke NFLOGD_LAUNCHER" >&2
+  exit 1
+fi
+
+printf 'Nov 22 03:00:01 dnsmasq[1]: query[A] hook.example.com from 192.168.1.5\n' > "${HOOK_ROOT}/dns.log"
+PATH="${HOOK_BIN}:$PATH" LOG_DIR="$HOOK_LOGS" DNS_LOG="${HOOK_ROOT}/dns.log" \
+  FW_ACCEPT_LOG="${HOOK_ROOT}/fw-accept.log" FW_DROP_LOG="${HOOK_ROOT}/fw-drop.log" \
+  SYSLOG_DIR="${HOOK_ROOT}/varlog" SKIP_SIGNALS=1 MAX_JFFS_PCT=70 \
+  sh "$ARCHIVE_SCRIPT"
+
+if ! grep -qE -- "^(-P )?-k ${HOOK_LOGS}$" "$DF_CALLS"; then
+  echo "FAIL: prune_archives did not check df -k on LOG_DIR when JFFS_MOUNT unset" >&2
+  exit 1
+fi
+
+# --- Test 6: Full-filesystem capacity guard preserves older unrelated archives ---
+SHARED_LOGS="${TMP_ROOT}/shared-logs"
+mkdir -p "$SHARED_LOGS"
+UNREL_OLD="${SHARED_LOGS}/other-service-20260101-000000.log.gz"
+UNREL_PFX="${SHARED_LOGS}/dns-notes.log.gz"
+TEL_NEW="${SHARED_LOGS}/dns-20261122-035500.log.gz"
+printf 'other' | gzip -c > "$UNREL_OLD"
+printf 'notes' | gzip -c > "$UNREL_PFX"
+printf 'telemetry' | gzip -c > "$TEL_NEW"
+touch -t 202601010000 "$UNREL_OLD" "$UNREL_PFX"
+touch -t 202611220355 "$TEL_NEW"
+
+PATH="${HOOK_BIN}:$PATH" MOCK_DF_PCT="95%" LOG_DIR="$SHARED_LOGS" \
+  DNS_LOG="${HOOK_ROOT}/empty-dns.log" FW_ACCEPT_LOG="${HOOK_ROOT}/empty-accept.log" \
+  FW_DROP_LOG="${HOOK_ROOT}/empty-drop.log" SYSLOG_DIR="${HOOK_ROOT}/varlog" \
+  SKIP_SIGNALS=1 MAX_KEEP=14 MAX_JFFS_PCT=70 \
+  sh "$ARCHIVE_SCRIPT"
+
+if [ -e "$TEL_NEW" ]; then
+  echo "FAIL: capacity guard failed to prune telemetry archive ${TEL_NEW} at 95% usage" >&2
+  exit 1
+fi
+if [ ! -f "$UNREL_OLD" ] || [ ! -f "$UNREL_PFX" ]; then
+  echo "FAIL: capacity guard deleted unrelated archives in shared LOG_DIR" >&2
+  exit 1
+fi
+
+# --- Test 7: Subdirectory ending in .log.gz must not target CWD sentinel, and unremovable file stops loop ---
+SUBDIR_LOGS="${TMP_ROOT}/subdir-logs"
+CWD_DIR="${TMP_ROOT}/cron-cwd"
+mkdir -p "${SUBDIR_LOGS}/old.log.gz" "$CWD_DIR"
+NESTED_FILE="${SUBDIR_LOGS}/old.log.gz/dns-20261201-010203.log.gz"
+CWD_SENTINEL="${CWD_DIR}/dns-20261201-010203.log.gz"
+printf 'nested' | gzip -c > "$NESTED_FILE"
+printf 'sentinel' | gzip -c > "$CWD_SENTINEL"
+
+(
+  cd "$CWD_DIR"
+  PATH="${HOOK_BIN}:$PATH" MOCK_DF_PCT="95%" LOG_DIR="$SUBDIR_LOGS" \
+    DNS_LOG="${HOOK_ROOT}/empty-dns.log" FW_ACCEPT_LOG="${HOOK_ROOT}/empty-accept.log" \
+    FW_DROP_LOG="${HOOK_ROOT}/empty-drop.log" SYSLOG_DIR="${HOOK_ROOT}/varlog" \
+    SKIP_SIGNALS=1 MAX_KEEP=14 MAX_JFFS_PCT=70 \
+    sh "$ARCHIVE_SCRIPT"
+)
+
+if [ ! -f "$CWD_SENTINEL" ]; then
+  echo "FAIL: pruning removed same-named sentinel in working directory" >&2
+  exit 1
+fi
+if [ ! -f "$NESTED_FILE" ]; then
+  echo "FAIL: pruning descended into subdirectory old.log.gz" >&2
+  exit 1
+fi
+
+if [ "$(id -u)" -ne 0 ]; then
+  RO_LOGS="${TMP_ROOT}/ro-logs"
+  mkdir -p "$RO_LOGS"
+  RO_FILE="${RO_LOGS}/dns-20261201-020304.log.gz"
+  printf 'locked' | gzip -c > "$RO_FILE"
+  chmod 555 "$RO_LOGS"
+  RO_ERR="${TMP_ROOT}/ro-prune.err"
+  PATH="${HOOK_BIN}:$PATH" MOCK_DF_PCT="95%" LOG_DIR="$RO_LOGS" \
+    DNS_LOG="${HOOK_ROOT}/empty-dns.log" FW_ACCEPT_LOG="${HOOK_ROOT}/empty-accept.log" \
+    FW_DROP_LOG="${HOOK_ROOT}/empty-drop.log" SYSLOG_DIR="${HOOK_ROOT}/varlog" \
+    SKIP_SIGNALS=1 MAX_KEEP=14 MAX_JFFS_PCT=70 \
+    sh "$ARCHIVE_SCRIPT" 2>"$RO_ERR" || true
+  chmod 755 "$RO_LOGS"
+  if ! grep -q "failed to prune" "$RO_ERR"; then
+    echo "FAIL: unremovable archive did not emit prune failure diagnostic" >&2
+    exit 1
+  fi
+fi
+
 echo "PASS: archive-logs.sh verified (failure preservation, corruption rejection, retry recovery, ramcheck failure visibility + recovery + RAM cap)"
