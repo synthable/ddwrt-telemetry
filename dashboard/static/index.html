@@ -1,0 +1,453 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>DD-WRT Router · Unified Telemetry</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link
+    href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+    rel="stylesheet"
+  />
+  <link rel="stylesheet" href="/styles.css" />
+  <script>
+    (function () {
+      var q = new URLSearchParams(location.search).get("theme");
+      var saved = localStorage.getItem("ddwrt-theme");
+      var pref = window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark";
+      document.documentElement.dataset.theme = q === "light" || q === "dark" ? q : (saved || pref);
+    })();
+  </script>
+</head>
+<body>
+  <a class="skip-link" href="#main-content">Skip to main telemetry</a>
+  <div class="shell">
+    <!-- Unified Command Header -->
+    <header class="topbar" role="banner">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">
+          <span class="led" id="syncLed"></span>
+        </div>
+        <div>
+          <div class="title-row">
+            <h1 class="brand-title"><span id="routerNameTitle">DD-WRT Router</span> <span class="brand-sep" aria-hidden="true">/</span> Unified Telemetry</h1>
+            <nav class="primary-tabs" id="primaryTabs" role="tablist" aria-label="Telemetry views">
+              <button type="button" role="tab" id="tabBtnDns" aria-selected="true" aria-controls="viewDns" data-tab="dns" class="active">DNS Telemetry</button>
+              <button type="button" role="tab" id="tabBtnFirewall" aria-selected="false" aria-controls="viewFirewall" data-tab="firewall">Perimeter Firewall</button>
+            </nav>
+          </div>
+          <div class="brand-meta mono">
+            <span id="metaRouter">192.168.1.1</span>
+            <span class="dot" aria-hidden="true">·</span>
+            <span id="metaScope" title="Supplied rc_firewall.sh hooks IPv4 iptables chains only (IPv6 ip6tables not included)">IPv4 iptables · WAN: wan</span>
+            <span class="dot" aria-hidden="true">·</span>
+            <span id="metaSync">Not synced</span>
+            <span class="dot" aria-hidden="true">·</span>
+            <span id="metaSources">0 sources</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="controls">
+        <div class="segmented" id="rangeSelector" role="radiogroup" aria-label="Telemetry time window">
+          <button type="button" role="radio" aria-checked="false" data-range="15m">15m</button>
+          <button type="button" role="radio" aria-checked="false" data-range="1h">1h</button>
+          <button type="button" role="radio" aria-checked="false" data-range="6h">6h</button>
+          <button type="button" role="radio" aria-checked="false" data-range="24h">24h</button>
+          <button type="button" role="radio" aria-checked="false" data-range="7d">7d</button>
+          <button type="button" role="radio" aria-checked="true" data-range="all" class="active">All</button>
+        </div>
+
+        <span class="select-wrap">
+          <select id="autoRefreshSelect" class="select-ctrl" aria-label="Live UI refresh interval">
+            <option value="3" selected>Live: 3s</option>
+            <option value="10">Live: 10s</option>
+            <option value="30">Live: 30s</option>
+            <option value="0">Live: Paused</option>
+          </select>
+        </span>
+
+        <button type="button" class="btn btn-ghost" id="themeToggleBtn" aria-label="Switch color theme" aria-pressed="false" title="Toggle Light / Dark mode">
+          <span id="themeToggleIcon" aria-hidden="true">☀</span>
+          <span id="themeToggleLabel">Light</span>
+        </button>
+        <button type="button" class="btn btn-ghost" id="exportBtn" title="Export active filtered view as CSV">CSV</button>
+        <button type="button" class="btn btn-primary" id="syncBtn">
+          <span class="sync-icon" aria-hidden="true">↻</span>
+          <span id="syncBtnLabel">Sync Router</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- Error / Status Toast -->
+    <div class="banner banner-error hidden" id="errorBanner" role="alert"></div>
+
+    <div id="main-content">
+      <!-- ==================== DNS TELEMETRY VIEW ==================== -->
+      <section id="viewDns" role="tabpanel" aria-labelledby="tabBtnDns">
+        <div class="subbar">
+          <div class="subbar-info mono muted">dnsmasq query telemetry &amp; AdGuard block tracking</div>
+          <div class="subbar-controls">
+            <label class="toggle-chip" title="Hide reverse-DNS PTR lookups">
+              <input type="checkbox" id="hidePtrToggle" />
+              <span>Hide PTR</span>
+            </label>
+          </div>
+        </div>
+
+        <div class="filter-bar hidden" id="dnsActiveFilterBar" role="region" aria-label="Active DNS filters">
+          <span class="filter-bar-label mono">ACTIVE FILTERS</span>
+          <div class="filter-chips" id="dnsActiveFilterChips"></div>
+          <button type="button" class="btn-link" id="dnsClearFiltersBtn">Reset all</button>
+        </div>
+
+        <section class="kpi-grid" aria-label="DNS summary metrics">
+          <article class="kpi-card kpi-total">
+            <div class="kpi-head">
+              <h2 class="kpi-label">TOTAL QUERIES</h2>
+              <span class="kpi-badge mono" id="dnsKpiQpm">0.0 /m</span>
+            </div>
+            <div class="kpi-value mono" id="dnsKpiTotal" aria-live="polite">0</div>
+            <div class="kpi-sub" id="dnsKpiSpan">Awaiting log data</div>
+          </article>
+
+          <article class="kpi-card kpi-blocked clickable" role="button" tabindex="0" aria-pressed="false" data-status-click="blocked" title="Click to filter blocked queries">
+            <div class="kpi-head">
+              <h2 class="kpi-label">ADGUARD BLOCKED</h2>
+              <span class="kpi-badge badge-blocked mono" id="dnsKpiBlockedPct">0.0%</span>
+            </div>
+            <div class="kpi-value mono" id="dnsKpiBlocked" aria-live="polite">0</div>
+            <div class="kpi-sub">Null-routed (0.0.0.0 / ::)</div>
+          </article>
+
+          <article class="kpi-card kpi-cached clickable" role="button" tabindex="0" aria-pressed="false" data-status-click="cached" title="Click to filter cached queries">
+            <div class="kpi-head">
+              <h2 class="kpi-label">CACHE HIT RATE</h2>
+              <span class="kpi-badge badge-cached mono" id="dnsKpiCachedCount">0</span>
+            </div>
+            <div class="kpi-value mono" id="dnsKpiCachedPct" aria-live="polite">0.0%</div>
+            <div class="kpi-sub">Served locally by dnsmasq</div>
+          </article>
+
+          <article class="kpi-card kpi-clients">
+            <div class="kpi-head">
+              <h2 class="kpi-label">ACTIVE LAN DEVICES</h2>
+              <span class="kpi-badge mono" id="dnsKpiNxCount">0 NX</span>
+            </div>
+            <div class="kpi-value mono" id="dnsKpiClients" aria-live="polite">0</div>
+            <div class="kpi-sub" id="dnsKpiTopClient">Top talker: —</div>
+          </article>
+        </section>
+
+        <div class="workspace">
+          <div class="col-main">
+            <section class="panel" aria-labelledby="dnsTimelineHeading">
+              <div class="panel-header">
+                <div>
+                  <h2 class="panel-title" id="dnsTimelineHeading">Query Activity Timeline</h2>
+                  <p class="panel-sub">Stacked volume by resolution status</p>
+                </div>
+                <div class="legend" aria-hidden="true">
+                  <span class="legend-item"><i class="swatch sw-allowed"></i>Allowed</span>
+                  <span class="legend-item"><i class="swatch sw-cached"></i>Cached</span>
+                  <span class="legend-item"><i class="swatch sw-blocked"></i>Blocked</span>
+                  <span class="legend-item"><i class="swatch sw-nxdomain"></i>NXDOMAIN</span>
+                </div>
+              </div>
+              <div class="chart-wrap" id="dnsTimelineWrap">
+                <svg
+                  id="dnsTimelineSvg"
+                  class="timeline-svg"
+                  viewBox="0 0 800 180"
+                  preserveAspectRatio="none"
+                  role="img"
+                  aria-label="DNS query activity timeline"
+                  aria-describedby="dnsTimelineSummary"
+                ></svg>
+                <p class="sr-only" id="dnsTimelineSummary">No queries loaded yet.</p>
+                <div class="chart-tooltip hidden" id="dnsChartTooltip" role="status"></div>
+                <div class="chart-empty hidden" id="dnsTimelineEmpty">No queries in selected window</div>
+              </div>
+              <div class="chart-axis mono" id="dnsTimelineAxis" aria-hidden="true"></div>
+            </section>
+
+            <section class="panel panel-stream" aria-labelledby="dnsStreamHeading">
+              <div class="panel-header stream-header">
+                <div>
+                  <h2 class="panel-title" id="dnsStreamHeading">Query Log Stream</h2>
+                  <p class="panel-sub" id="dnsStreamCountLabel" aria-live="polite">Showing 0 of 0</p>
+                </div>
+                <div class="stream-tools">
+                  <label for="dnsSearchInput" class="sr-only">Filter DNS queries by domain, device, IP, or answer</label>
+                  <input
+                    type="search"
+                    id="dnsSearchInput"
+                    class="search-input mono"
+                    placeholder="Filter domain, device, IP..."
+                    autocomplete="off"
+                  />
+                  <div class="seg-pills" id="dnsStatusPills" role="radiogroup" aria-label="Filter by resolution status">
+                    <button type="button" role="radio" aria-checked="true" data-status="all" class="active">All</button>
+                    <button type="button" role="radio" aria-checked="false" data-status="blocked">Blocked</button>
+                    <button type="button" role="radio" aria-checked="false" data-status="allowed">Allowed</button>
+                    <button type="button" role="radio" aria-checked="false" data-status="cached">Cached</button>
+                    <button type="button" role="radio" aria-checked="false" data-status="nxdomain">NX</button>
+                  </div>
+                </div>
+              </div>
+
+              <div class="table-wrap">
+                <table class="log-table" aria-label="Real-time DNS Query Log Stream">
+                  <thead>
+                    <tr>
+                      <th scope="col">Time</th>
+                      <th scope="col">LAN Device</th>
+                      <th scope="col">Type</th>
+                      <th scope="col">Domain</th>
+                      <th scope="col">Status</th>
+                      <th scope="col">Answer / Upstream</th>
+                    </tr>
+                  </thead>
+                  <tbody id="dnsQueryTableBody"></tbody>
+                </table>
+                <div class="table-empty hidden" id="dnsTableEmpty">No matching DNS queries.</div>
+              </div>
+
+              <div class="table-footer">
+                <span class="mono muted" id="dnsPageStatus">—</span>
+                <div class="pager">
+                  <button type="button" class="btn btn-ghost btn-sm" id="dnsPrevPageBtn" disabled>← Newer</button>
+                  <button type="button" class="btn btn-ghost btn-sm" id="dnsNextPageBtn" disabled>Older →</button>
+                </div>
+              </div>
+            </section>
+          </div>
+
+          <aside class="col-rail" aria-label="LAN devices and domain leaderboards">
+            <section class="panel" aria-labelledby="dnsDevicesHeading">
+              <div class="panel-header">
+                <div>
+                  <h2 class="panel-title" id="dnsDevicesHeading">LAN Devices</h2>
+                  <p class="panel-sub">Click a device to isolate its queries</p>
+                </div>
+                <span class="pill-count mono" id="dnsDeviceTotalBadge">0</span>
+              </div>
+              <div class="device-list" id="dnsDeviceList"></div>
+            </section>
+
+            <section class="panel" aria-label="Domain leaderboards">
+              <div class="panel-header">
+                <div class="tab-group" id="dnsDomainTabs" role="tablist" aria-label="Leaderboard category">
+                  <button type="button" role="tab" aria-selected="true" data-tab="domains" class="active">Top Domains</button>
+                  <button type="button" role="tab" aria-selected="false" data-tab="blocked">Top Blocked</button>
+                  <button type="button" role="tab" aria-selected="false" data-tab="nxdomain">NXDOMAIN</button>
+                </div>
+              </div>
+              <div class="bar-list" id="dnsDomainLeaderboard" role="tabpanel"></div>
+            </section>
+
+            <section class="panel" aria-labelledby="dnsQtypesHeading">
+              <div class="panel-header">
+                <h2 class="panel-title" id="dnsQtypesHeading">Record Types</h2>
+              </div>
+              <div class="chip-grid" id="dnsQtypeGrid"></div>
+            </section>
+          </aside>
+        </div>
+      </section>
+
+      <!-- ==================== PERIMETER FIREWALL VIEW ==================== -->
+      <section id="viewFirewall" class="hidden" role="tabpanel" aria-labelledby="tabBtnFirewall">
+        <div class="subbar">
+          <div class="subbar-controls">
+            <div class="segmented" id="fwVerdictSelector" role="radiogroup" aria-label="Firewall verdict">
+              <button type="button" role="radio" aria-checked="true" data-verdict="blocked" class="active">Blocked</button>
+              <button type="button" role="radio" aria-checked="false" data-verdict="allowed">Allowed</button>
+              <button type="button" role="radio" aria-checked="false" data-verdict="all">All</button>
+            </div>
+            <label
+              class="toggle-chip"
+              title="View filter only: hides heuristically inferred late UDP 443/80/53 and TCP RST/FIN/ACK teardown drops. All raw events remain stored and accessible when unchecked."
+            >
+              <input type="checkbox" id="fwHideStaleToggle" />
+              <span>Hide Stale Return</span>
+            </label>
+          </div>
+          <div class="subbar-info mono muted">IPv4 iptables NFLOG telemetry</div>
+        </div>
+
+        <section class="kernel-strip" aria-label="Live kernel iptables counters">
+          <div class="kernel-strip-label mono">LIVE KERNEL COUNTERS</div>
+          <div class="kernel-items" id="fwKernelCounters"></div>
+        </section>
+
+        <div class="filter-bar filter-bar-fw hidden" id="fwActiveFilterBar" role="region" aria-label="Active firewall filters">
+          <span class="filter-bar-label mono">FILTERED BY</span>
+          <div class="filter-chips" id="fwActiveFilterChips"></div>
+          <button type="button" class="btn-link" id="fwClearFiltersBtn">Reset all</button>
+        </div>
+
+        <section class="kpi-grid" aria-label="Firewall summary metrics">
+          <article class="kpi-card kpi-total">
+            <div class="kpi-head">
+              <h2 class="kpi-label mono" id="fwKpiTotalLabel">LOGGED DROPS</h2>
+              <span class="kpi-badge mono" id="fwKpiEpm">0.0 /m</span>
+            </div>
+            <div class="kpi-value mono" id="fwKpiTotal" aria-live="polite">0</div>
+            <div class="kpi-sub" id="fwKpiSpan">Awaiting firewall log data</div>
+          </article>
+
+          <article class="kpi-card kpi-probe clickable" role="button" tabindex="0" aria-pressed="false" data-cat-click="probe" title="Click to isolate heuristically inferred inbound probes and scans (well-known/privileged ports, TCP SYN, non-TCP/UDP protocols, portscan/bruteforce)">
+            <div class="kpi-head">
+              <h2 class="kpi-label mono">INBOUND PROBES (INFERRED)</h2>
+              <span class="kpi-badge badge-probe mono" id="fwKpiProbePct">0.0%</span>
+            </div>
+            <div class="kpi-value mono" id="fwKpiProbes" aria-live="polite">0</div>
+            <div class="kpi-sub" id="fwKpiPingSub">0 ICMP pings</div>
+          </article>
+
+          <article class="kpi-card kpi-sources">
+            <div class="kpi-head">
+              <h2 class="kpi-label mono">UNIQUE SOURCE IPs</h2>
+              <span class="kpi-badge mono" id="fwKpiStaleBadge">0 stale</span>
+            </div>
+            <div class="kpi-value mono" id="fwKpiSources" aria-live="polite">0</div>
+            <div class="kpi-sub mono" id="fwKpiTopSource">Top: —</div>
+          </article>
+
+          <article class="kpi-card kpi-targets">
+            <div class="kpi-head">
+              <h2 class="kpi-label mono">TARGETED SERVICES</h2>
+              <span class="kpi-badge badge-amber mono" id="fwKpiTopPortBadge">—</span>
+            </div>
+            <div class="kpi-value mono" id="fwKpiTargets" aria-live="polite">0</div>
+            <div class="kpi-sub" id="fwKpiTopPortSub">Distinct destination ports / protos</div>
+          </article>
+        </section>
+
+        <div class="workspace">
+          <div class="col-main">
+            <section class="panel" aria-labelledby="fwTimelineHeading">
+              <div class="panel-header">
+                <div>
+                  <h2 class="panel-title" id="fwTimelineHeading">Perimeter Drop Timeline</h2>
+                  <p class="panel-sub">IPv4 iptables telemetry · Heuristic labels inferred from ports, protocols &amp; TCP flags (raw events always preserved)</p>
+                </div>
+                <div class="legend" aria-hidden="true">
+                  <span class="legend-item"><i class="swatch sw-probe"></i>Probe</span>
+                  <span class="legend-item"><i class="swatch sw-ping"></i>Ping</span>
+                  <span class="legend-item"><i class="swatch sw-other"></i>Other</span>
+                  <span class="legend-item"><i class="swatch sw-stale"></i>Stale</span>
+                  <span class="legend-item"><i class="swatch sw-outbound"></i>Outbound</span>
+                  <span class="legend-item"><i class="swatch sw-local"></i>Local</span>
+                </div>
+              </div>
+              <div class="chart-wrap" id="fwTimelineWrap">
+                <svg
+                  id="fwTimelineSvg"
+                  class="timeline-svg"
+                  viewBox="0 0 800 175"
+                  preserveAspectRatio="none"
+                  role="img"
+                  aria-label="Perimeter firewall event timeline"
+                  aria-describedby="fwTimelineSummary"
+                ></svg>
+                <p class="sr-only" id="fwTimelineSummary">No firewall events loaded yet.</p>
+                <div class="chart-tooltip hidden" id="fwChartTooltip" role="status"></div>
+                <div class="chart-empty hidden" id="fwTimelineEmpty">No firewall events in selected window</div>
+              </div>
+              <div class="chart-axis mono" id="fwTimelineAxis" aria-hidden="true"></div>
+            </section>
+
+            <section class="panel" aria-labelledby="fwStreamHeading">
+              <div class="panel-header stream-header">
+                <div>
+                  <h2 class="panel-title" id="fwStreamHeading">Packet Drop Log</h2>
+                  <p class="panel-sub" id="fwStreamCountLabel" aria-live="polite">Showing 0 of 0</p>
+                </div>
+                <div class="stream-tools">
+                  <label for="fwSearchInput" class="sr-only">Search firewall events by IP, port, service, protocol, or TCP flag</label>
+                  <input
+                    type="search"
+                    id="fwSearchInput"
+                    class="search-input mono"
+                    placeholder="Search IP, port, service..."
+                    autocomplete="off"
+                  />
+                  <div class="seg-pills" id="fwCatPills" role="radiogroup" aria-label="Filter by traffic category">
+                    <button type="button" role="radio" aria-checked="true" data-cat="all" class="active">All</button>
+                    <button type="button" role="radio" aria-checked="false" data-cat="probe">Probes</button>
+                    <button type="button" role="radio" aria-checked="false" data-cat="ping">Pings</button>
+                    <button type="button" role="radio" aria-checked="false" data-cat="other">Other</button>
+                    <button type="button" role="radio" aria-checked="false" data-cat="stale">Stale</button>
+                    <button type="button" role="radio" aria-checked="false" data-cat="outbound">Outbound</button>
+                    <button type="button" role="radio" aria-checked="false" data-cat="local">Local</button>
+                  </div>
+                </div>
+              </div>
+
+              <div class="table-wrap">
+                <table class="log-table" aria-label="Real-time Firewall Packet Log">
+                  <thead>
+                    <tr>
+                      <th scope="col">Time</th>
+                      <th scope="col" title="Heuristic classification inferred from packet ports, protocol, TCP flags, and interface; raw log events are preserved">Category (Inferred)</th>
+                      <th scope="col">Proto</th>
+                      <th scope="col">Source IP : Port</th>
+                      <th scope="col">Target Port / Service</th>
+                      <th scope="col">Details</th>
+                    </tr>
+                  </thead>
+                  <tbody id="fwEventTableBody"></tbody>
+                </table>
+                <div class="table-empty hidden" id="fwTableEmpty">No matching firewall events.</div>
+              </div>
+
+              <div class="table-footer">
+                <span class="mono muted" id="fwPageStatus">—</span>
+                <div class="pager">
+                  <button type="button" class="btn btn-ghost btn-sm" id="fwPrevPageBtn" disabled>← Newer</button>
+                  <button type="button" class="btn btn-ghost btn-sm" id="fwNextPageBtn" disabled>Older →</button>
+                </div>
+              </div>
+            </section>
+          </div>
+
+          <aside class="col-rail" aria-label="Source IPs, targeted ports, and protocols">
+            <section class="panel" aria-labelledby="fwSourcesHeading">
+              <div class="panel-header">
+                <div>
+                  <h2 class="panel-title" id="fwSourcesHeading">Top Source IPs</h2>
+                  <p class="panel-sub">Click an IP to isolate its activity</p>
+                </div>
+                <span class="pill-count mono" id="fwSrcCountBadge">0</span>
+              </div>
+              <div class="intel-list" id="fwSourceList"></div>
+            </section>
+
+            <section class="panel" aria-labelledby="fwPortsHeading">
+              <div class="panel-header">
+                <div>
+                  <h2 class="panel-title" id="fwPortsHeading">Targeted Ports &amp; Protocols</h2>
+                  <p class="panel-sub">Click a service to filter events</p>
+                </div>
+              </div>
+              <div class="bar-list" id="fwPortLeaderboard"></div>
+            </section>
+
+            <section class="panel" aria-labelledby="fwProtosHeading">
+              <div class="panel-header">
+                <h2 class="panel-title" id="fwProtosHeading">Protocols</h2>
+              </div>
+              <div class="chip-grid" id="fwProtoGrid"></div>
+            </section>
+          </aside>
+        </div>
+      </section>
+    </div>
+  </div>
+
+  <script src="/app.js" defer></script>
+</body>
+</html>
