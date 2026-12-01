@@ -259,24 +259,41 @@ archive_files() {
   return 1
 }
 
+list_telemetry_archives() {
+  LS_FLAGS="$1"
+  PREFIX_FILTER="${2:-}"
+  ls "$LS_FLAGS" "${LOG_DIR}/"*.log.gz 2>/dev/null | "$AWK_BIN" -v pfx="$PREFIX_FILTER" '
+    {
+      n = split($0, parts, "/")
+      name = parts[n]
+      if (pfx != "") {
+        pat = "^" pfx "-[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]-[0-9][0-9][0-9][0-9][0-9][0-9]\\.log\\.gz$"
+      } else {
+        pat = "^(dns|fw-drop|fw-accept|syslog)-[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]-[0-9][0-9][0-9][0-9][0-9][0-9]\\.log\\.gz$"
+      }
+      if (name ~ pat) print $0
+    }
+  '
+}
+
 prune_archives() {
-  # Prune beyond MAX_KEEP per log type
+  # Prune beyond MAX_KEEP per telemetry log type (never touch unrelated archives)
   for PREFIX in dns fw-drop fw-accept syslog; do
-    COUNT=$(ls -1 "${LOG_DIR}/${PREFIX}-"*.log.gz 2>/dev/null | wc -l)
+    COUNT=$(list_telemetry_archives "-1" "$PREFIX" | wc -l | tr -d ' ')
     if [ "$COUNT" -gt "$MAX_KEEP" ]; then
       DEL=$((COUNT - MAX_KEEP))
-      ls -1 "${LOG_DIR}/${PREFIX}-"*.log.gz 2>/dev/null | head -n "$DEL" | while read -r F; do
+      list_telemetry_archives "-1" "$PREFIX" | head -n "$DEL" | while IFS= read -r F; do
         rm -f "$F"
       done
     fi
   done
 
-  # Hard /jffs capacity guard
+  # Hard archive-mount capacity guard (telemetry archives only)
   if [ -d "$JFFS_MOUNT" ]; then
     while true; do
-      PCT=$(df -k "$JFFS_MOUNT" 2>/dev/null | awk 'NR==2 {gsub(/%/,"",$5); print $5}')
+      PCT=$( (df -P -k "$JFFS_MOUNT" 2>/dev/null || df -k "$JFFS_MOUNT" 2>/dev/null) | "$AWK_BIN" 'NR>1 && NF>=5 {p=$(NF-1)} END{gsub(/%/,"",p); print p}')
       [ -z "$PCT" ] || [ "$PCT" -lt "$MAX_JFFS_PCT" ] && break
-      OLDEST=$(ls -1tr "${LOG_DIR}/"*.log.gz 2>/dev/null | head -n 1)
+      OLDEST=$(list_telemetry_archives "-1tr" | head -n 1)
       [ -z "$OLDEST" ] && break
       rm -f "$OLDEST"
     done

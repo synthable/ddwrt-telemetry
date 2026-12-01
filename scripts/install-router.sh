@@ -160,7 +160,7 @@ for p in "$@"; do
     cur=$(dirname "$cur")
   done
   [ -d "$cur" ] || cur="/"
-  avail=$(df -k "$cur" 2>/dev/null | awk 'NR==2{print $4}')
+  avail=$( (df -P -k "$cur" 2>/dev/null || df -k "$cur" 2>/dev/null) | awk 'NR>1 && NF>=5 {a=$(NF-2)} END{print a}')
   echo "AVAIL=${p}|${cur}|${avail}"
 done
 EOF
@@ -280,4 +280,8 @@ echo "      55 3 * * * root ${REMOTE_ARCHIVE_SCRIPT} >/dev/null 2>&1"
 echo "      15 * * * * root ${REMOTE_ARCHIVE_SCRIPT} ramcheck >/dev/null 2>&1"
 echo ""
 echo "Then start both local dashboards with:"
-echo "  make run"
+if [[ "${NFLOGD_LISTEN}" != "192.168.1.1:8789" ]]; then
+  echo "  ROUTER_API=http://${NFLOGD_LISTEN} make run"
+else
+  echo "  make run"
+fi

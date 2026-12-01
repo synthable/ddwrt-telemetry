@@ -66,7 +66,12 @@ fi
 avail="${MOCK_DF_AVAIL_KB:-65536}"
 pct="${MOCK_DF_USE_PCT:-20%}"
 printf 'Filesystem           1K-blocks      Used Available Use%% Mounted on\n'
-printf '/dev/mock0              131072     32768 %9s %s %s\n' "$avail" "$pct" "${target:-/}"
+if [ "${MOCK_DF_WRAPPED:-0}" = "1" ]; then
+  printf '/dev/mapper/very-long-router-volume-name\n'
+  printf '                        131072     32768 %9s %s %s\n' "$avail" "$pct" "${target:-/}"
+else
+  printf '/dev/mock0              131072     32768 %9s %s %s\n' "$avail" "$pct" "${target:-/}"
+fi
 EOF
 chmod 755 "${MOCK_BIN}/df"
 
@@ -158,8 +163,26 @@ echo "${DEF_OUT}" | grep -q "/jffs/scripts/archive-logs.sh" || {
   echo "FAIL: default output missing archive-logs.sh hook" >&2
   exit 1
 }
+echo "${DEF_OUT}" | grep -qx "  make run" || {
+  echo "FAIL: default output should print 'make run'" >&2
+  exit 1
+}
 
-# --- Test 2: Custom --prefix /opt/telemetry ---
+# --- Test 2: Custom --prefix /opt/telemetry (including wrapped df device output) ---
+MOCK_DF_WRAPPED=1 MOCK_DF_AVAIL_KB=65536 bash "${STAGE_REPO}/scripts/install-router.sh" \
+  --router root@192.0.2.1 \
+  --token-file "${TOKEN_FILE}" \
+  --prefix /opt/telemetry \
+  --dry-run >/dev/null
+
+if MOCK_DF_WRAPPED=1 MOCK_DF_AVAIL_KB=2048 bash "${STAGE_REPO}/scripts/install-router.sh" \
+  --router root@192.0.2.1 \
+  --prefix /opt/telemetry \
+  --min-free-kb 8192 \
+  --dry-run >/dev/null 2>&1; then
+  echo "FAIL: wrapped df output with insufficient space should fail preflight" >&2
+  exit 1
+fi
 DF_LOG_OPT="${TMP_ROOT}/df-opt.log"
 MOCK_DF_LOG="${DF_LOG_OPT}" bash "${STAGE_REPO}/scripts/install-router.sh" \
   --router root@192.0.2.1 \
@@ -229,6 +252,10 @@ assert_eq "${STARTUP_LAUNCHER}" "${E2E_SCRIPTS}/nflogd-launch.sh" "printed Start
 assert_eq "${FIREWALL_LAUNCHER}" "${E2E_SCRIPTS}/nflogd-launch.sh" "printed Firewall NFLOGD_LAUNCHER"
 assert_eq "${CRON_RAMCHECK_LINE}" "${E2E_SCRIPTS}/archive-logs.sh ramcheck" "printed Cron ramcheck command"
 assert_eq "${CRON_DAILY_LINE}" "${E2E_SCRIPTS}/archive-logs.sh" "printed Cron daily command"
+echo "${INSTALL_OUT}" | grep -qx "  ROUTER_API=http://10.0.0.1:9789 make run" || {
+  echo "FAIL: custom --listen output missing 'ROUTER_API=http://10.0.0.1:9789 make run'" >&2
+  exit 1
+}
 
 STUB_LOG="${TMP_ROOT}/e2e/stub-launches.log"
 E2E_DNS_LOG="${TMP_ROOT}/e2e/dns.log"
@@ -283,7 +310,7 @@ ls "${E2E_LOGS}"/dns-*.log.gz >/dev/null 2>&1 || {
   echo "FAIL: daily archive did not write dns-*.log.gz into ${E2E_LOGS}" >&2
   exit 1
 }
-grep -qx -- "-k ${E2E_LOGS}" "${E2E_DF_LOG}" || {
+grep -qE -- "^(-P )?-k ${E2E_LOGS}$" "${E2E_DF_LOG}" || {
   echo "FAIL: prune_archives did not run df -k on ${E2E_LOGS} (df log: $(cat "${E2E_DF_LOG}"))" >&2
   exit 1
 }

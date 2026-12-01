@@ -412,8 +412,13 @@ exit 1
 EOF
 cat > "${HOOK_BIN}/df" <<EOF
 #!/bin/sh
+target=""
+for a in "\$@"; do
+  target="\$a"
+done
 printf '%s\n' "\$*" >> "${DF_CALLS}"
-printf 'Filesystem 1K-blocks Used Available Use%% Mounted on\n/dev/mock 10000 1000 9000 10%% %s\n' "\$2"
+pct="\${MOCK_DF_PCT:-10%}"
+printf 'Filesystem 1K-blocks Used Available Use%% Mounted on\n/dev/mock 10000 1000 9000 %s %s\n' "\$pct" "\$target"
 EOF
 cat > "${HOOK_SCRIPTS}/nflogd-launch.sh" <<EOF
 #!/bin/sh
@@ -438,8 +443,35 @@ PATH="${HOOK_BIN}:$PATH" LOG_DIR="$HOOK_LOGS" DNS_LOG="${HOOK_ROOT}/dns.log" \
   SYSLOG_DIR="${HOOK_ROOT}/varlog" SKIP_SIGNALS=1 MAX_JFFS_PCT=70 \
   sh "$ARCHIVE_SCRIPT"
 
-if ! grep -qx -- "-k ${HOOK_LOGS}" "$DF_CALLS"; then
+if ! grep -qE -- "^(-P )?-k ${HOOK_LOGS}$" "$DF_CALLS"; then
   echo "FAIL: prune_archives did not check df -k on LOG_DIR when JFFS_MOUNT unset" >&2
+  exit 1
+fi
+
+# --- Test 6: Full-filesystem capacity guard preserves older unrelated archives ---
+SHARED_LOGS="${TMP_ROOT}/shared-logs"
+mkdir -p "$SHARED_LOGS"
+UNREL_OLD="${SHARED_LOGS}/other-service-20260101-000000.log.gz"
+UNREL_PFX="${SHARED_LOGS}/dns-notes.log.gz"
+TEL_NEW="${SHARED_LOGS}/dns-20261122-035500.log.gz"
+printf 'other' | gzip -c > "$UNREL_OLD"
+printf 'notes' | gzip -c > "$UNREL_PFX"
+printf 'telemetry' | gzip -c > "$TEL_NEW"
+touch -t 202601010000 "$UNREL_OLD" "$UNREL_PFX"
+touch -t 202611220355 "$TEL_NEW"
+
+PATH="${HOOK_BIN}:$PATH" MOCK_DF_PCT="95%" LOG_DIR="$SHARED_LOGS" \
+  DNS_LOG="${HOOK_ROOT}/empty-dns.log" FW_ACCEPT_LOG="${HOOK_ROOT}/empty-accept.log" \
+  FW_DROP_LOG="${HOOK_ROOT}/empty-drop.log" SYSLOG_DIR="${HOOK_ROOT}/varlog" \
+  SKIP_SIGNALS=1 MAX_KEEP=14 MAX_JFFS_PCT=70 \
+  sh "$ARCHIVE_SCRIPT"
+
+if [ -e "$TEL_NEW" ]; then
+  echo "FAIL: capacity guard failed to prune telemetry archive ${TEL_NEW} at 95% usage" >&2
+  exit 1
+fi
+if [ ! -f "$UNREL_OLD" ] || [ ! -f "$UNREL_PFX" ]; then
+  echo "FAIL: capacity guard deleted unrelated archives in shared LOG_DIR" >&2
   exit 1
 fi
 
