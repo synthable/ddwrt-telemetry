@@ -262,7 +262,19 @@ archive_files() {
 list_telemetry_archives() {
   LS_FLAGS="$1"
   PREFIX_FILTER="${2:-}"
-  ls "$LS_FLAGS" "${LOG_DIR}/"*.log.gz 2>/dev/null | "$AWK_BIN" -v pfx="$PREFIX_FILTER" '
+  LOG_PREFIX="${LOG_DIR%/}/"
+  ls "$LS_FLAGS" "${LOG_PREFIX}"*.log.gz 2>/dev/null | while IFS= read -r CANDIDATE; do
+    [ -f "$CANDIDATE" ] && [ ! -L "$CANDIDATE" ] || continue
+    case "$CANDIDATE" in
+      "${LOG_PREFIX}"*)
+        REL="${CANDIDATE#"$LOG_PREFIX"}"
+        case "$REL" in
+          */*) continue ;;
+          *) printf '%s\n' "$CANDIDATE" ;;
+        esac
+        ;;
+    esac
+  done | "$AWK_BIN" -v pfx="$PREFIX_FILTER" '
     {
       n = split($0, parts, "/")
       name = parts[n]
@@ -279,10 +291,10 @@ list_telemetry_archives() {
 prune_archives() {
   # Prune beyond MAX_KEEP per telemetry log type (never touch unrelated archives)
   for PREFIX in dns fw-drop fw-accept syslog; do
-    COUNT=$(list_telemetry_archives "-1" "$PREFIX" | wc -l | tr -d ' ')
+    COUNT=$(list_telemetry_archives "-1d" "$PREFIX" | wc -l | tr -d ' ')
     if [ "$COUNT" -gt "$MAX_KEEP" ]; then
       DEL=$((COUNT - MAX_KEEP))
-      list_telemetry_archives "-1" "$PREFIX" | head -n "$DEL" | while IFS= read -r F; do
+      list_telemetry_archives "-1d" "$PREFIX" | head -n "$DEL" | while IFS= read -r F; do
         rm -f "$F"
       done
     fi
@@ -293,9 +305,12 @@ prune_archives() {
     while true; do
       PCT=$( (df -P -k "$JFFS_MOUNT" 2>/dev/null || df -k "$JFFS_MOUNT" 2>/dev/null) | "$AWK_BIN" 'NR>1 && NF>=5 {p=$(NF-1)} END{gsub(/%/,"",p); print p}')
       [ -z "$PCT" ] || [ "$PCT" -lt "$MAX_JFFS_PCT" ] && break
-      OLDEST=$(list_telemetry_archives "-1tr" | head -n 1)
+      OLDEST=$(list_telemetry_archives "-1trd" | head -n 1)
       [ -z "$OLDEST" ] && break
-      rm -f "$OLDEST"
+      if ! rm -f "$OLDEST" || [ -e "$OLDEST" ]; then
+        echo "archive-logs: failed to prune ${OLDEST}; stopping capacity pruning" >&2
+        break
+      fi
     done
   fi
 }

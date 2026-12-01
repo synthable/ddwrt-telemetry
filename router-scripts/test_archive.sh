@@ -475,4 +475,50 @@ if [ ! -f "$UNREL_OLD" ] || [ ! -f "$UNREL_PFX" ]; then
   exit 1
 fi
 
+# --- Test 7: Subdirectory ending in .log.gz must not target CWD sentinel, and unremovable file stops loop ---
+SUBDIR_LOGS="${TMP_ROOT}/subdir-logs"
+CWD_DIR="${TMP_ROOT}/cron-cwd"
+mkdir -p "${SUBDIR_LOGS}/old.log.gz" "$CWD_DIR"
+NESTED_FILE="${SUBDIR_LOGS}/old.log.gz/dns-20261201-010203.log.gz"
+CWD_SENTINEL="${CWD_DIR}/dns-20261201-010203.log.gz"
+printf 'nested' | gzip -c > "$NESTED_FILE"
+printf 'sentinel' | gzip -c > "$CWD_SENTINEL"
+
+(
+  cd "$CWD_DIR"
+  PATH="${HOOK_BIN}:$PATH" MOCK_DF_PCT="95%" LOG_DIR="$SUBDIR_LOGS" \
+    DNS_LOG="${HOOK_ROOT}/empty-dns.log" FW_ACCEPT_LOG="${HOOK_ROOT}/empty-accept.log" \
+    FW_DROP_LOG="${HOOK_ROOT}/empty-drop.log" SYSLOG_DIR="${HOOK_ROOT}/varlog" \
+    SKIP_SIGNALS=1 MAX_KEEP=14 MAX_JFFS_PCT=70 \
+    sh "$ARCHIVE_SCRIPT"
+)
+
+if [ ! -f "$CWD_SENTINEL" ]; then
+  echo "FAIL: pruning removed same-named sentinel in working directory" >&2
+  exit 1
+fi
+if [ ! -f "$NESTED_FILE" ]; then
+  echo "FAIL: pruning descended into subdirectory old.log.gz" >&2
+  exit 1
+fi
+
+if [ "$(id -u)" -ne 0 ]; then
+  RO_LOGS="${TMP_ROOT}/ro-logs"
+  mkdir -p "$RO_LOGS"
+  RO_FILE="${RO_LOGS}/dns-20261201-020304.log.gz"
+  printf 'locked' | gzip -c > "$RO_FILE"
+  chmod 555 "$RO_LOGS"
+  RO_ERR="${TMP_ROOT}/ro-prune.err"
+  PATH="${HOOK_BIN}:$PATH" MOCK_DF_PCT="95%" LOG_DIR="$RO_LOGS" \
+    DNS_LOG="${HOOK_ROOT}/empty-dns.log" FW_ACCEPT_LOG="${HOOK_ROOT}/empty-accept.log" \
+    FW_DROP_LOG="${HOOK_ROOT}/empty-drop.log" SYSLOG_DIR="${HOOK_ROOT}/varlog" \
+    SKIP_SIGNALS=1 MAX_KEEP=14 MAX_JFFS_PCT=70 \
+    sh "$ARCHIVE_SCRIPT" 2>"$RO_ERR" || true
+  chmod 755 "$RO_LOGS"
+  if ! grep -q "failed to prune" "$RO_ERR"; then
+    echo "FAIL: unremovable archive did not emit prune failure diagnostic" >&2
+    exit 1
+  fi
+fi
+
 echo "PASS: archive-logs.sh verified (failure preservation, corruption rejection, retry recovery, ramcheck failure visibility + recovery + RAM cap)"
