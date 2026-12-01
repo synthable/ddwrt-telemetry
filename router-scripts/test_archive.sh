@@ -396,4 +396,51 @@ if [ "$ACTUAL_FW_BYTES" -ne "$EXPECTED_FW_BYTES" ]; then
   exit 1
 fi
 
+# --- Test 5: ensure_nflogd uses NFLOGD_LAUNCHER and prune_archives checks LOG_DIR when JFFS_MOUNT unset ---
+HOOK_ROOT="${TMP_ROOT}/hook-test"
+HOOK_BIN="${HOOK_ROOT}/bin"
+HOOK_SCRIPTS="${HOOK_ROOT}/scripts"
+HOOK_LOGS="${HOOK_ROOT}/logs"
+mkdir -p "$HOOK_BIN" "$HOOK_SCRIPTS" "$HOOK_LOGS"
+
+LAUNCH_OUT="${HOOK_ROOT}/launcher-args.txt"
+DF_CALLS="${HOOK_ROOT}/df-calls.txt"
+
+cat > "${HOOK_BIN}/pidof" <<'EOF'
+#!/bin/sh
+exit 1
+EOF
+cat > "${HOOK_BIN}/df" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "${DF_CALLS}"
+printf 'Filesystem 1K-blocks Used Available Use%% Mounted on\n/dev/mock 10000 1000 9000 10%% %s\n' "\$2"
+EOF
+cat > "${HOOK_SCRIPTS}/nflogd-launch.sh" <<EOF
+#!/bin/sh
+printf 'launched\n' >> "${LAUNCH_OUT}"
+EOF
+chmod +x "${HOOK_BIN}/pidof" "${HOOK_BIN}/df" "${HOOK_SCRIPTS}/nflogd-launch.sh"
+
+PATH="${HOOK_BIN}:$PATH" LOG_DIR="$HOOK_LOGS" DNS_LOG="${HOOK_ROOT}/dns.log" \
+  NFLOGD_LAUNCHER="${HOOK_SCRIPTS}/nflogd-launch.sh" \
+  SKIP_SIGNALS=0 MAX_JFFS_PCT=70 \
+  sh "$ARCHIVE_SCRIPT" ramcheck
+sleep 0.2
+
+if [ ! -s "$LAUNCH_OUT" ]; then
+  echo "FAIL: ensure_nflogd did not invoke NFLOGD_LAUNCHER" >&2
+  exit 1
+fi
+
+printf 'Nov 22 03:00:01 dnsmasq[1]: query[A] hook.example.com from 192.168.1.5\n' > "${HOOK_ROOT}/dns.log"
+PATH="${HOOK_BIN}:$PATH" LOG_DIR="$HOOK_LOGS" DNS_LOG="${HOOK_ROOT}/dns.log" \
+  FW_ACCEPT_LOG="${HOOK_ROOT}/fw-accept.log" FW_DROP_LOG="${HOOK_ROOT}/fw-drop.log" \
+  SYSLOG_DIR="${HOOK_ROOT}/varlog" SKIP_SIGNALS=1 MAX_JFFS_PCT=70 \
+  sh "$ARCHIVE_SCRIPT"
+
+if ! grep -qx -- "-k ${HOOK_LOGS}" "$DF_CALLS"; then
+  echo "FAIL: prune_archives did not check df -k on LOG_DIR when JFFS_MOUNT unset" >&2
+  exit 1
+fi
+
 echo "PASS: archive-logs.sh verified (failure preservation, corruption rejection, retry recovery, ramcheck failure visibility + recovery + RAM cap)"

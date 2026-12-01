@@ -13,18 +13,25 @@
 #   (# archive-logs: RAM_CAP_OVERFLOW discarded_records=<N> discarded_bytes=<B> max_prev_bytes=<M>)
 #   so the recovered archive explicitly records how much data was discarded.
 
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+INSTALL_ENV="${INSTALL_ENV:-${SCRIPT_DIR}/install-paths.env}"
+if [ -r "$INSTALL_ENV" ]; then
+  . "$INSTALL_ENV"
+fi
+
 LOG_DIR="${LOG_DIR:-/jffs/logs}"
 DNS_LOG="${DNS_LOG:-/tmp/dns.log}"
 FW_ACCEPT_LOG="${FW_ACCEPT_LOG:-/tmp/fw-accept.log}"
 FW_DROP_LOG="${FW_DROP_LOG:-/tmp/fw-drop.log}"
 SYSLOG_DIR="${SYSLOG_DIR:-/var/log}"
-JFFS_MOUNT="${JFFS_MOUNT:-/jffs}"
+JFFS_MOUNT="${JFFS_MOUNT:-$LOG_DIR}"
 NFLOGD_BIN="${NFLOGD_BIN:-/jffs/bin/nflogd}"
+NFLOGD_LAUNCHER="${NFLOGD_LAUNCHER:-${SCRIPT_DIR}/nflogd-launch.sh}"
 GZIP_BIN="${GZIP_BIN:-gzip}"
 AWK_BIN="${AWK_BIN:-awk}"
 TMP_STATE_DIR="${TMPDIR:-/tmp}"
 MAX_KEEP="${MAX_KEEP:-14}"          # keep last 14 daily archives per log type
-MAX_JFFS_PCT="${MAX_JFFS_PCT:-70}"  # prune oldest archives if /jffs reaches 70%
+MAX_JFFS_PCT="${MAX_JFFS_PCT:-70}"  # prune oldest archives if archive mount reaches 70%
 MAX_RAM_KB="${MAX_RAM_KB:-16384}"   # 16 MB RAM cap for live /tmp/dns.log
 SKIP_SIGNALS="${SKIP_SIGNALS:-0}"
 
@@ -42,8 +49,18 @@ reopen_nflogd() {
 
 ensure_nflogd() {
   [ "$SKIP_SIGNALS" = "1" ] && return 0
+  pidof nflogd >/dev/null 2>&1 && return 0
+  if [ -x "$NFLOGD_LAUNCHER" ]; then
+    ("$NFLOGD_LAUNCHER" </dev/null >/dev/null 2>&1 &)
+    return 0
+  fi
   [ -x "$NFLOGD_BIN" ] || return 0
-  pidof nflogd >/dev/null 2>&1 || ("$NFLOGD_BIN" </dev/null >/dev/null 2>&1 &)
+  ("$NFLOGD_BIN" \
+    -http-listen "${NFLOGD_LISTEN:-192.168.1.1:8789}" \
+    -tz "${NFLOGD_TZ:-America/Los_Angeles}" \
+    -token-file "${NFLOGD_TOKEN_FILE:-/jffs/etc/nflogd.token}" \
+    -archive-dir "${NFLOGD_ARCHIVE_DIR:-$LOG_DIR}" \
+    </dev/null >/dev/null 2>&1 &)
 }
 
 # Preserve any leftover .rot from a prior failed archive run before rotating a fresh live log.

@@ -13,9 +13,8 @@
 
 IPTABLES_BIN="${IPTABLES_BIN:-iptables}"
 NF_LOG_PROC="${NF_LOG_PROC:-/proc/net/netfilter/nf_log}"
+NFLOGD_LAUNCHER="${NFLOGD_LAUNCHER:-/jffs/scripts/nflogd-launch.sh}"
 NFLOGD_BIN="${NFLOGD_BIN:-/jffs/bin/nflogd}"
-NFLOGD_LISTEN="${NFLOGD_LISTEN:-192.168.1.1:8789}"
-NFLOGD_TZ="${NFLOGD_TZ:-America/Los_Angeles}"
 BACKUP_FILE="${BACKUP_FILE:-/tmp/ddwrt-telemetry-rc_firewall.backup}"
 SLEEP_SEC="${SLEEP_SEC:-5}"
 SKIP_DAEMON="${SKIP_DAEMON:-0}"
@@ -301,7 +300,7 @@ if [ "$SLEEP_SEC" -gt 0 ] 2>/dev/null; then
 fi
 
 if [ "$SKIP_DAEMON" != "1" ]; then
-  if [ ! -x "$NFLOGD_BIN" ]; then
+  if [ ! -x "$NFLOGD_LAUNCHER" ] && [ ! -x "$NFLOGD_BIN" ]; then
     exit 0
   fi
 fi
@@ -310,8 +309,18 @@ fi
 check_nflog_support || exit 1
 
 if [ "$SKIP_DAEMON" != "1" ]; then
-  pidof nflogd >/dev/null 2>&1 || \
-    ("$NFLOGD_BIN" -http-listen "$NFLOGD_LISTEN" -tz "$NFLOGD_TZ" </dev/null >/dev/null 2>&1 &)
+  if ! pidof nflogd >/dev/null 2>&1; then
+    if [ -x "$NFLOGD_LAUNCHER" ]; then
+      ("$NFLOGD_LAUNCHER" </dev/null >/dev/null 2>&1 &)
+    else
+      ("$NFLOGD_BIN" \
+        -http-listen "${NFLOGD_LISTEN:-192.168.1.1:8789}" \
+        -tz "${NFLOGD_TZ:-America/Los_Angeles}" \
+        -token-file "${NFLOGD_TOKEN_FILE:-/jffs/etc/nflogd.token}" \
+        -archive-dir "${NFLOGD_ARCHIVE_DIR:-/jffs/logs}" \
+        </dev/null >/dev/null 2>&1 &)
+    fi
+  fi
 fi
 
 # Snapshot each chain's unfiltered stock LOG rules to BACKUP_FILE BEFORE modifying the chain,
