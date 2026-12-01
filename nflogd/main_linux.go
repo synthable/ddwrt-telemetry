@@ -75,6 +75,7 @@ func (gw *groupWriter) WriteLine(line string) {
 		gw.bw = nil
 		_ = os.Rename(gw.path, gw.path+".prev")
 		_ = gw.openLocked()
+		archiveRotations.Add(1)
 	}
 }
 
@@ -308,14 +309,14 @@ func main() {
 		} else {
 			startFileTailer(*dnsLog, "dns", b, stopFlush)
 			startHTTPServer(apiConfig{
-				ListenAddr: *httpListen,
-				Token:      token,
-				AcceptLog:  *acceptPath,
-				DropLog:    *dropPath,
-				DnsLog:     *dnsLog,
-				ArchiveDir: *archiveDir,
-				StartedAt:  time.Now(),
-				Broker:     b,
+				ListenAddr:  *httpListen,
+				Token:       token,
+				AcceptLog:   *acceptPath,
+				DropLog:     *dropPath,
+				DnsLog:      *dnsLog,
+				ArchiveDir:  *archiveDir,
+				StartedAt:   time.Now(),
+				Broker:      b,
 			})
 		}
 	}
@@ -359,6 +360,9 @@ func main() {
 		n, _, err := syscall.Recvfrom(fd, buf, 0)
 		if err != nil {
 			if errors.Is(err, syscall.EINTR) || errors.Is(err, syscall.ENOBUFS) {
+				if errors.Is(err, syscall.ENOBUFS) {
+					netlinkDrops.Add(1)
+				}
 				continue
 			}
 			time.Sleep(100 * time.Millisecond)
@@ -376,9 +380,14 @@ func main() {
 				if w, exists := writers[pkt.group]; exists {
 					line := formatLogLine(hostname, pkt, ifc.Name(pkt.inDev), ifc.Name(pkt.outDev), loc)
 					w.WriteLine(line)
+					lineLen := int64(len(line))
 					if pkt.group == uint16(*acceptGroup) {
+						eventsTotal.Add("accept", 1)
+						bytesWritten.Add("accept", lineLen)
 						b.Publish("accept", line)
 					} else {
+						eventsTotal.Add("drop", 1)
+						bytesWritten.Add("drop", lineLen)
 						b.Publish("drop", line)
 					}
 				}

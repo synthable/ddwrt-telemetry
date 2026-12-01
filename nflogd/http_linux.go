@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"crypto/subtle"
 	"encoding/json"
+	"expvar"
 	"fmt"
 	"io"
 	"net/http"
@@ -28,6 +29,14 @@ type broker struct {
 	mu   sync.RWMutex
 	subs map[chan streamEvent]struct{}
 }
+
+// Prometheus metrics
+var (
+	eventsTotal = expvar.NewMap("nflogd_events_total")
+	bytesWritten = expvar.NewMap("nflogd_bytes_written_total")
+	netlinkDrops = expvar.NewInt("nflogd_netlink_drops_total")
+	archiveRotations = expvar.NewInt("nflogd_archive_rotations_total")
+)
 
 func newBroker() *broker {
 	return &broker{subs: make(map[chan streamEvent]struct{})}
@@ -351,6 +360,8 @@ func startHTTPServer(cfg apiConfig) *http.Server {
 				want[strings.TrimSpace(part)] = true
 			}
 		}
+		// JSON format support: ?format=json
+		jsonFormat := r.URL.Query().Get("format") == "json"
 
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.Header().Set("Cache-Control", "no-cache")
@@ -379,21 +390,155 @@ func startHTTPServer(cfg apiConfig) *http.Server {
 				if !want[ev.Kind] {
 					continue
 				}
-				_, _ = fmt.Fprintf(w, "event: %s\ndata: %s\n\n", ev.Kind, ev.Line)
+				if jsonFormat {
+					// Parse the log line into structured fields
+					fields := parseLogLineForJSON(ev.Kind, ev.Line)
+					fields["kind"] = ev.Kind
+					fields["raw"] = ev.Line
+					data, _ := json.Marshal(fields)
+					_, _ = fmt.Fprintf(w, "event: %s\ndata: %s\n\n", ev.Kind, string(data))
+				} else {
+					_, _ = fmt.Fprintf(w, "event: %s\ndata: %s\n\n", ev.Kind, ev.Line)
+				}
 				flusher.Flush()
 			}
 		}
 	}))
 
-	srv := &http.Server{
-		Addr:              cfg.ListenAddr,
-		Handler:           mux,
-		ReadHeaderTimeout: 5 * time.Second,
+	mux.HandleFunc("/api/metrics", func(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+	expvar.Do(func(kv expvar.KeyValue) {
+		fmt.Fprintf(w, "%s %v\n", kv.Key, kv.Value)
+	})
+})
+
+srv := &http.Server{
+	Addr:              cfg.ListenAddr,
+	Handler:           mux,
+	ReadHeaderTimeout: 5 * time.Second,
+}
+go func() {
+	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		fmt.Fprintf(os.Stderr, "nflogd: http server error: %v\n", err)
 	}
-	go func() {
-		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			fmt.Fprintf(os.Stderr, "nflogd: http server error: %v\n", err)
+}()
+return srv
+}
+
+// parseLogLineForJSON extracts structured fields from a syslog-format log line.
+// Returns a map suitable for JSON marshaling.
+func parseLogLineForJSON(kind, line string) map[string]any {
+	fields := make(map[string]any)
+	line = strings.TrimSpace(line)
+	if line == "" {
+		return fields
+	}
+
+	// Format: "Jan _2 15:04:05.000 router kern.info kernel: [123.456789] DROP IN=wan OUT= SRC=1.2.3.4 DST=..."
+	// Extract timestamp from kernel bracket
+	if idx := strings.Index(line, "] "); idx > 0 {
+		if start := strings.LastIndex(line[:idx], "["); start >= 0 {
+			fields["ktime"] = line[start+1 : idx]
 		}
-	}()
-	return srv
+	}
+
+	// Parse key=value pairs after the action
+	parts := strings.Fields(line)
+	actionFound := false
+	for _, p := range parts {
+		if !actionFound {
+			if p == "ACCEPT" || p == "DROP" || p == "REJECT" {
+				fields["action"] = p
+				actionFound = true
+			}
+			continue
+		}
+		if eq := strings.Index(p, "="); eq > 0 {
+			key := strings.ToLower(p[:eq])
+			val := p[eq+1:]
+			// Normalize common fields
+			switch key {
+			case "in":
+				fields["in_iface"] = val
+			case "out":
+				fields["out_iface"] = val
+			case "src":
+				fields["src_ip"] = val
+			case "dst":
+				fields["dst_ip"] = val
+			case "proto":
+				fields["proto"] = val
+			case "spt":
+				if v, err := strconv.Atoi(val); err == nil {
+					fields["src_port"] = v
+				}
+			case "dpt":
+				if v, err := strconv.Atoi(val); err == nil {
+					fields["dst_port"] = v
+				}
+			case "len":
+				if v, err := strconv.Atoi(val); err == nil {
+					fields["length"] = v
+				}
+			case "ttl":
+				if v, err := strconv.Atoi(val); err == nil {
+					fields["ttl"] = v
+				}
+			case "id":
+				if v, err := strconv.Atoi(val); err == nil {
+					fields["ip_id"] = v
+				}
+			case "type":
+				fields["icmp_type"] = val
+			case "code":
+				if v, err := strconv.Atoi(val); err == nil {
+					fields["icmp_code"] = v
+				}
+			case "mark":
+				fields["mark"] = val
+			default:
+				fields[key] = val
+			}
+		}
+	}
+
+	// Add flags for TCP
+	if strings.Contains(line, " SYN") {
+		if fields["flags"] == nil {
+			fields["flags"] = []string{}
+		}
+		fields["flags"] = append(fields["flags"].([]string), "SYN")
+	}
+	if strings.Contains(line, " ACK") {
+		if fields["flags"] == nil {
+			fields["flags"] = []string{}
+		}
+		fields["flags"] = append(fields["flags"].([]string), "ACK")
+	}
+	if strings.Contains(line, " FIN") {
+		if fields["flags"] == nil {
+			fields["flags"] = []string{}
+		}
+		fields["flags"] = append(fields["flags"].([]string), "FIN")
+	}
+	if strings.Contains(line, " RST") {
+		if fields["flags"] == nil {
+			fields["flags"] = []string{}
+		}
+		fields["flags"] = append(fields["flags"].([]string), "RST")
+	}
+	if strings.Contains(line, " PSH") {
+		if fields["flags"] == nil {
+			fields["flags"] = []string{}
+		}
+		fields["flags"] = append(fields["flags"].([]string), "PSH")
+	}
+	if strings.Contains(line, " URG") {
+		if fields["flags"] == nil {
+			fields["flags"] = []string{}
+		}
+		fields["flags"] = append(fields["flags"].([]string), "URG")
+	}
+
+	return fields
 }
