@@ -239,6 +239,7 @@
   function renderDnsFilters() {
     const d = state.dns;
     const chips = [];
+    if (d.hidePtr) chips.push({ key: "hidePtr", text: "view: hiding PTR lookups" });
     if (d.client) {
       const dev = d.lastData?.devices?.find((x) => x.ip === d.client);
       const label = dev ? `${dev.name} (${dev.ip})` : d.client;
@@ -592,8 +593,14 @@
 
   function renderFwKpis(data) {
     const s = data.summary;
-    $("fwKpiTotalLabel").textContent =
-      state.fw.verdict === "allowed" ? "LOGGED ACCEPTS" : (state.fw.verdict === "all" ? "LOGGED EVENTS" : "LOGGED DROPS");
+    const verdictCopy = {
+      blocked: { kpi: "LOGGED DROPS", chart: "Perimeter Drop Timeline", table: "Packet Drop Log" },
+      allowed: { kpi: "LOGGED ACCEPTS", chart: "Allowed Traffic Timeline", table: "Allowed Packet Log" },
+      all: { kpi: "LOGGED EVENTS", chart: "Perimeter Traffic Timeline", table: "Packet Event Log" },
+    }[state.fw.verdict] || { kpi: "LOGGED DROPS", chart: "Perimeter Drop Timeline", table: "Packet Drop Log" };
+    $("fwKpiTotalLabel").textContent = verdictCopy.kpi;
+    $("fwTimelineHeading").textContent = verdictCopy.chart;
+    $("fwStreamHeading").textContent = verdictCopy.table;
     $("fwKpiTotal").textContent = fmtNum(s.total);
     $("fwKpiEpm").textContent = `${s.epm} /m`;
 
@@ -1057,6 +1064,10 @@
     const btn = e.target.closest("button[data-clear]");
     if (!btn) return;
     const k = btn.dataset.clear;
+    if (k === "hidePtr") {
+      state.dns.hidePtr = false;
+      $("hidePtrToggle").checked = false;
+    }
     if (k === "client") state.dns.client = "";
     if (k === "status") {
       setDnsStatus("all");
@@ -1072,6 +1083,8 @@
   });
 
   $("dnsClearFiltersBtn").addEventListener("click", () => {
+    state.dns.hidePtr = false;
+    $("hidePtrToggle").checked = false;
     state.dns.client = "";
     state.dns.status = "all";
     state.dns.qtype = "all";
@@ -1082,6 +1095,9 @@
       const on = b.dataset.status === "all";
       b.classList.toggle("active", on);
       b.setAttribute("aria-checked", on ? "true" : "false");
+    });
+    document.querySelectorAll("[data-status-click]").forEach((card) => {
+      card.setAttribute("aria-pressed", "false");
     });
     loadDns();
   });
@@ -1114,6 +1130,9 @@
       const on = b.dataset.cat === "all";
       b.classList.toggle("active", on);
       b.setAttribute("aria-checked", on ? "true" : "false");
+    });
+    document.querySelectorAll("[data-cat-click]").forEach((card) => {
+      card.setAttribute("aria-pressed", "false");
     });
     loadFirewall();
   });
@@ -1234,6 +1253,9 @@
       const on = b.dataset.cat === "all";
       b.classList.toggle("active", on);
       b.setAttribute("aria-checked", on ? "true" : "false");
+    });
+    document.querySelectorAll("[data-cat-click]").forEach((card) => {
+      card.setAttribute("aria-pressed", "false");
     });
     loadFirewall();
   });

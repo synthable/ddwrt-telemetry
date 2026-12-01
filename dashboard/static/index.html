@@ -59,12 +59,14 @@
           <button type="button" role="radio" aria-checked="true" data-range="all" class="active">All</button>
         </div>
 
-        <select id="autoRefreshSelect" class="select-ctrl" aria-label="Live UI refresh interval">
-          <option value="3" selected>Live: 3s</option>
-          <option value="10">Live: 10s</option>
-          <option value="30">Live: 30s</option>
-          <option value="0">Live: Paused</option>
-        </select>
+        <span class="select-wrap">
+          <select id="autoRefreshSelect" class="select-ctrl" aria-label="Live UI refresh interval">
+            <option value="3" selected>Live: 3s</option>
+            <option value="10">Live: 10s</option>
+            <option value="30">Live: 30s</option>
+            <option value="0">Live: Paused</option>
+          </select>
+        </span>
 
         <button type="button" class="btn btn-ghost" id="themeToggleBtn" aria-label="Switch color theme" aria-pressed="false" title="Toggle Light / Dark mode">
           <span id="themeToggleIcon" aria-hidden="true">☀</span>
@@ -182,7 +184,7 @@
                     type="search"
                     id="dnsSearchInput"
                     class="search-input mono"
-                    placeholder="Filter domain, device, IP, answer..."
+                    placeholder="Filter domain, device, IP..."
                     autocomplete="off"
                   />
                   <div class="seg-pills" id="dnsStatusPills" role="radiogroup" aria-label="Filter by resolution status">
@@ -370,7 +372,7 @@
                     type="search"
                     id="fwSearchInput"
                     class="search-input mono"
-                    placeholder="Search IP, port, service, proto, flag..."
+                    placeholder="Search IP, port, service..."
                     autocomplete="off"
                   />
                   <div class="seg-pills" id="fwCatPills" role="radiogroup" aria-label="Filter by traffic category">
