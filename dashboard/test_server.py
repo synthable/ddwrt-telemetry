@@ -259,6 +259,80 @@ class UnifiedServerSyncAndRetentionTests(unittest.TestCase):
             self.assertEqual(store2.queries[0].domain, "old.example.com")
             self.assertEqual(len(store2.events), 1)
 
+    def test_dns_reload_preserves_live_firewall_events(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            store = self._make_store(Path(td))
+            fw_line = (
+                "Nov 22 03:00:02 router kern.info kernel: [1795354802.100000] ACCEPT "
+                "IN=br0 OUT=wan SRC=192.168.1.10 DST=140.82.114.6 LEN=60 TTL=63 "
+                "ID=2001 PROTO=TCP SPT=52001 DPT=443 SYN"
+            )
+            store._ingest_sse_line("accept", fw_line)
+            self.assertEqual(len(store.events), 1)
+
+            store._ingest_sse_line(
+                "dns",
+                "Nov 22 03:00:03 dnsmasq[1234]: query[A] example.org from 192.168.1.10",
+            )
+            store._ingest_sse_line(
+                "dns",
+                "Nov 22 03:00:03 dnsmasq[1234]: reply example.org is 93.184.216.34",
+            )
+
+            with mock.patch.object(
+                server,
+                "load_all_firewall_logs",
+                side_effect=AssertionError("DNS reload must not reload firewall logs"),
+            ):
+                store.reload_dns_local()
+
+            self.assertEqual(len(store.queries), 1)
+            self.assertEqual(store.queries[0].domain, "example.org")
+            self.assertEqual(len(store.events), 1)
+            self.assertEqual(store.events[0].dst_ip, "140.82.114.6")
+
+    def test_full_reload_merges_intervening_firewall_sse_events(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            store = self._make_store(Path(td))
+            initial_drop = (
+                "Nov 22 03:00:01 router kern.info kernel: [1795354801.000000] DROP "
+                "IN=wan OUT= SRC=198.51.100.20 DST=203.0.113.10 LEN=60 TTL=54 "
+                "ID=1001 PROTO=TCP SPT=51234 DPT=3389 SYN\n"
+            )
+            (store.data_dir / "fw-drop.log").write_text(initial_drop, encoding="utf-8")
+            store.reload_local()
+            self.assertEqual(len(store.events), 1)
+
+            intervening_accept = (
+                "Nov 22 03:00:05 router kern.info kernel: [1795354805.250000] ACCEPT "
+                "IN=br0 OUT=wan SRC=192.168.1.10 DST=140.82.114.6 LEN=60 TTL=63 "
+                "ID=2002 PROTO=TCP SPT=52002 DPT=443 SYN"
+            )
+            real_loader = server.load_all_firewall_logs
+            injected = False
+
+            def racy_loader(data_dir: Path, devices: dict[str, str], wan_iface: str = "wan"):
+                nonlocal injected
+                result = real_loader(data_dir, devices, wan_iface=wan_iface)
+                if not injected:
+                    injected = True
+                    # Simulate live SSE firewall event arriving after disk snapshot read,
+                    # before reload_local acquires self._lock to replace self.events.
+                    store._ingest_sse_line("accept", intervening_accept)
+                return result
+
+            with mock.patch.object(server, "load_all_firewall_logs", side_effect=racy_loader):
+                store.reload_local()
+
+            self.assertTrue(injected)
+            self.assertEqual(len(store.events), 2)
+            self.assertEqual([e.action for e in store.events], ["DROP", "ACCEPT"])
+            self.assertEqual(store.events[1].dst_ip, "140.82.114.6")
+
+            # Subsequent reload deduplicates the now-on-disk event cleanly
+            store.reload_local()
+            self.assertEqual(len(store.events), 2)
+
 
 class _DummyServer:
     server_name = "localhost"

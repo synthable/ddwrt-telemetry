@@ -72,9 +72,12 @@ class UnifiedStore:
         self.auto_import_legacy = auto_import_legacy
 
         self._lock = threading.RLock()
+        self._reload_lock = threading.Lock()
         self.queries: list[DnsQuery] = []
         self.events: list[FirewallEvent] = []
         self._seen_fw: set[str] = set()
+        self._fw_sse_seq: int = 0
+        self._pending_sse_fw: list[tuple[int, FirewallEvent]] = []
         self.devices: dict[str, str] = {}
         self.counters: dict[str, dict] = {}
         self.dns_sources: list[str] = []
@@ -137,31 +140,63 @@ class UnifiedStore:
             return ""
         return path.read_text(encoding="utf-8", errors="replace").strip()
 
-    def reload_local(self) -> None:
-        if self.demo:
-            return
-        self.data_dir.mkdir(parents=True, exist_ok=True)
-        self.archives_dir.mkdir(parents=True, exist_ok=True)
+    def _load_device_map(self) -> dict[str, str]:
         conf_path = self.data_dir / "dnsmasq.conf"
         leases_path = self.data_dir / "dnsmasq.leases"
-        devices = parse_device_map(
+        return parse_device_map(
             conf_path.read_text(encoding="utf-8", errors="replace") if conf_path.exists() else "",
             leases_path.read_text(encoding="utf-8", errors="replace") if leases_path.exists() else "",
         )
-        queries, dns_sources = load_all_dns_logs(self.data_dir, devices)
-        events, counters, fw_sources = load_all_firewall_logs(
-            self.data_dir, devices, wan_iface=self.wan_iface
-        )
-        combined = list(dict.fromkeys([*dns_sources, *fw_sources]))
-        with self._lock:
-            self.devices = devices
-            self.queries = queries
-            self.events = events
-            self._seen_fw = {e.dedup_key for e in events}
-            self.counters = counters
-            self.dns_sources = dns_sources
-            self.fw_sources = fw_sources
-            self.sources = combined
+
+    def reload_dns_local(self) -> None:
+        """Reload only DNS queries and device map without touching live firewall state."""
+        if self.demo:
+            return
+        with self._reload_lock:
+            self.data_dir.mkdir(parents=True, exist_ok=True)
+            self.archives_dir.mkdir(parents=True, exist_ok=True)
+            devices = self._load_device_map()
+            queries, dns_sources = load_all_dns_logs(self.data_dir, devices)
+            with self._lock:
+                self.devices = devices
+                self.queries = queries
+                self.dns_sources = dns_sources
+                self.sources = list(dict.fromkeys([*dns_sources, *self.fw_sources]))
+
+    def reload_local(self) -> None:
+        if self.demo:
+            return
+        with self._reload_lock:
+            self.data_dir.mkdir(parents=True, exist_ok=True)
+            self.archives_dir.mkdir(parents=True, exist_ok=True)
+            with self._lock:
+                fw_gen = self._fw_sse_seq
+                wan_iface = self.wan_iface
+            devices = self._load_device_map()
+            queries, dns_sources = load_all_dns_logs(self.data_dir, devices)
+            events, counters, fw_sources = load_all_firewall_logs(
+                self.data_dir, devices, wan_iface=wan_iface
+            )
+            combined = list(dict.fromkeys([*dns_sources, *fw_sources]))
+            with self._lock:
+                seen_fw = {e.dedup_key for e in events}
+                merged = False
+                for seq, ev in self._pending_sse_fw:
+                    if seq > fw_gen and ev.dedup_key not in seen_fw:
+                        seen_fw.add(ev.dedup_key)
+                        events.append(ev)
+                        merged = True
+                if merged:
+                    events.sort(key=lambda e: (e.ts, float(e.ktime)))
+                self.devices = devices
+                self.queries = queries
+                self.events = events
+                self._seen_fw = seen_fw
+                self._pending_sse_fw = []
+                self.counters = counters
+                self.dns_sources = dns_sources
+                self.fw_sources = fw_sources
+                self.sources = combined
 
     def _pull_tail_file(
         self, remote_key: str, local_name: str, max_bytes: int = 1_500_000
@@ -289,7 +324,7 @@ class UnifiedStore:
         while not self._stop_event.wait(1.0):
             if self._dns_dirty:
                 self._dns_dirty = False
-                self.reload_local()
+                self.reload_dns_local()
                 with self._lock:
                     self.last_sync_ts = int(time.time())
 
@@ -348,6 +383,10 @@ class UnifiedStore:
                     if ev.dedup_key not in self._seen_fw:
                         self._seen_fw.add(ev.dedup_key)
                         self.events.append(ev)
+                        self._fw_sse_seq += 1
+                        self._pending_sse_fw.append((self._fw_sse_seq, ev))
+                if len(self._pending_sse_fw) > 5000:
+                    self._pending_sse_fw = self._pending_sse_fw[-2000:]
                 if len(self.events) > 25000:
                     self.events = self.events[-20000:]
                     self._seen_fw = {e.dedup_key for e in self.events}
